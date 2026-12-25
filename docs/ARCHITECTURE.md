@@ -29,6 +29,18 @@ root 服务本身具有设备 root 权限，能修改系统与模块；不把允
 
 网络进程在技术上也可以从 ksu 切换为 `u:r:adbd:s0`，同时保持 UID 2000 和 capabilities 清零。复用意味着采用 ROM 给原生 adbd 的整套 SELinux 授权，其中包括 USB、调试文件和系统属性等与纯网络解析无关的访问；本实现按独立网络域的边界使用 `altdb_net`。仅替换进程 context 不会重标记管理进程已创建的 socket，复用 adbd 时也需要核对继承 socket 的标签和权限。参见 [AOSP adbd 策略](https://android.googlesource.com/platform/system/sepolicy/+/refs/heads/main/private/adbd.te)。
 
+## APatch
+
+root 管理器由 `ksu::root()` 在 UID 0 时识别：KernelSU 驱动可用时按原流程运行，否则通过 KernelPatch supercall 确认 APatch。两者的权限模型不同，差异如下。
+
+- KernelPatch 按 UID 授权 su 与 supercall，且固定包含 UID 2000（shell）。已授权 UID 可以直接用 supercall 切换到 root，Linux no_new_privs 不起作用，也没有等价于 `KSU_NO_NEW_PRIVS` 的单进程开关。因此 APatch 上的网络进程使用 UID/GID 9999（AID_NOBODY），它不对应任何应用包，管理器不会为其授权。网络进程降权后会再次发出 supercall，若仍被接受则拒绝运行。
+- 服务进程仍为 UID 2000 / shell。APatch 始终允许 shell 执行 `su`，已配对的电脑可由此获得 root，与系统 adb 一致；`allow_adb_root` 关闭时也是如此。
+- KernelPatch 可以给进程附加 SELinux 豁免标记，由子进程继承，切换到其他域后仍然有效。`doctor` 与守护进程启动时在独立进程中降权并进入 `altdb_net`，再尝试切换到 shell 域；enforcing 模式下若切换成功，说明豁免仍在生效，拒绝运行。首次安装时 `sepolicy.rule` 尚未加载，此项在重启后的守护进程中检查。
+- root context 为 `u:r:magisk:s0`。安装脚本把 `sepolicy.rule` 中的目标类型 `ksu` 改为 `magisk`，并补充 KernelSU 内置而 APatch 缺少的 Unix stream socket 权限。root 服务沿用守护进程的 context。仅支持 APatch 默认的 magiskpolicy 模式。
+- busybox 位于 `/data/adb/ap/bin`。APatch 没有热安装，也不调用 `emulated-soft-reboot.sh`；其软重启会重复执行 `post-fs-data.sh`，因此该脚本在 APatch 上先停止旧服务，再启动看护脚本。
+
+接口依据：[su 授权](https://github.com/bmax121/KernelPatch/blob/main/kernel/patch/common/sucompat.c)、[supercall](https://github.com/bmax121/KernelPatch/blob/main/kernel/patch/common/supercall.c)、[SELinux 豁免](https://github.com/bmax121/KernelPatch/blob/main/kernel/patch/common/accctl.c)。
+
 ## 配对和认证
 
 - 配对 TLS 1.3；TLS exporter 为 `adb-label\0`，导出 64 字节。
@@ -106,5 +118,5 @@ mDNS 监听仅在已绑定的局域网接口（Wi-Fi 与物理以太网）上绑
 - `src/unix/transport.rs`：流复用、ACK、reverse。
 - `src/unix/services.rs`、`services/sync.rs`：独立服务、PTY 和 SYNC。
 - `src/unix/pty.rs`：PTY 分配、私有 devpts 和 namespace 生命周期。
-- `src/unix/ksu.rs`、`network.rs`、`mdns.rs`、`store.rs`：平台能力与持久化。
+- `src/unix/ksu.rs`、`apatch.rs`、`network.rs`、`mdns.rs`、`store.rs`：平台能力与持久化。
 - `webui/`、`module/`、`scripts/`：本地管理页面、模块脚本、构建和互操作测试。

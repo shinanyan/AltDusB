@@ -1,3 +1,5 @@
+//! Root manager integration: KernelSU, or APatch through [`apatch`].
+use super::apatch;
 use crate::config::MIN_KSU;
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -12,12 +14,56 @@ use std::{
         unix::process::CommandExt,
     },
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, atomic::AtomicBool, mpsc},
+    sync::{Arc, Mutex, OnceLock, atomic::AtomicBool, mpsc},
     time::{Duration, Instant},
 };
 
 const GET_INFO: libc::c_ulong = 0x80104b02;
 const DISABLE_ESCAPE: libc::c_ulong = 0x4b15;
+const NETWORK_CONTEXT: &str = "u:r:altdb_net:s0";
+const SHELL_CONTEXT: &str = "u:r:shell:s0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Root {
+    KernelSu,
+    APatch,
+}
+
+/// Call first as UID 0: APatch does not answer unauthorized UIDs. The result is
+/// cached so it stays available after a process drops its identity.
+pub fn root() -> Result<Root> {
+    static ROOT: OnceLock<Root> = OnceLock::new();
+    if let Some(root) = ROOT.get() {
+        return Ok(*root);
+    }
+    let root = if driver().is_ok() {
+        Root::KernelSu
+    } else {
+        ensure!(
+            apatch::authorized(),
+            "neither KernelSU v3.2.5+ nor APatch is available"
+        );
+        Root::APatch
+    };
+    Ok(*ROOT.get_or_init(|| root))
+}
+
+/// The root manager's tool directory and interactive shell startup file.
+pub fn root_shell(test: bool) -> Result<(&'static str, &'static str)> {
+    Ok(if test || root()? == Root::KernelSu {
+        ("/data/adb/ksu/bin", "/data/adb/ksu/.ksurc")
+    } else {
+        ("/data/adb/ap/bin", "/data/adb/ap/.aprc")
+    })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Environment {
+    KernelSu(Info),
+    APatch(apatch::Info),
+}
+
 #[repr(C)]
 #[derive(Default, Serialize)]
 pub struct Info {
@@ -84,13 +130,22 @@ pub fn prevent_escalation() -> Result<()> {
     Ok(())
 }
 
-pub fn check() -> Result<Info> {
+pub fn check() -> Result<Environment> {
     ensure!(unsafe { libc::geteuid() } == 0, "requires root");
     ensure!(
         property("ro.build.version.sdk")?.parse::<u32>()? >= 30,
         "requires Android 11+"
     );
     ensure!(cfg!(target_arch = "aarch64"), "requires ARM64");
+    if root()? == Root::APatch {
+        // Dropping the identity is irreversible, so this too needs a disposable
+        // process. It reports the reason on the inherited stderr.
+        let status = Command::new(std::env::current_exe()?)
+            .arg("probe-apatch")
+            .status()?;
+        ensure!(status.success(), "APatch network isolation check failed");
+        return Ok(Environment::APatch(apatch::info()?));
+    }
     let info = info()?;
     validate_info(&info)?;
     // Probe in a disposable process: this flag must never taint the supervisor.
@@ -101,7 +156,33 @@ pub fn check() -> Result<Info> {
         status.success(),
         "kernel does not implement KSU_NO_NEW_PRIVS"
     );
-    Ok(info)
+    Ok(Environment::KernelSu(info))
+}
+
+/// Disposable process only. KernelPatch can attach a SELinux bypass to a task
+/// which its children inherit, even after they enter another domain. Verify
+/// that the identity and the domain of the network worker both really apply.
+pub fn probe_apatch() -> Result<()> {
+    ensure!(
+        unsafe { libc::geteuid() } == 0 && root()? == Root::APatch,
+        "probe requires APatch root"
+    );
+    let enforcing = fs::read("/sys/fs/selinux/enforce")?.trim_ascii() == b"1";
+    network_identity()?;
+    match context(NETWORK_CONTEXT) {
+        Ok(()) => ensure!(
+            !enforcing || context(SHELL_CONTEXT).is_err(),
+            "APatch exempts this process from SELinux; the network worker cannot be confined"
+        ),
+        // sepolicy.rule is not loaded until the first boot after installation.
+        // Without the domain the worker itself refuses to start.
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                == Some(libc::EINVAL) => {}
+        Err(e) => return Err(e.context("cannot enter the network domain")),
+    }
+    Ok(())
 }
 
 pub fn context(name: &str) -> Result<()> {
@@ -109,15 +190,20 @@ pub fn context(name: &str) -> Result<()> {
     Ok(())
 }
 /// Invoked only in a disposable local diagnostic process. It execs su after
-/// dropping to the normal shell service identity. Only the blocked diagnostic
-/// applies KSU_NO_NEW_PRIVS; normal shell services follow KernelSU authorization.
+/// dropping to the normal shell service identity, which follows the root
+/// manager's authorization of shell. The blocked diagnostic instead applies the
+/// network worker's protection: KSU_NO_NEW_PRIVS, or its separate UID on APatch.
 pub fn probe_shell_su(allow: bool) -> Result<()> {
     use std::os::unix::process::CommandExt;
     ensure!(unsafe { libc::geteuid() } == 0, "probe requires root");
-    if !allow {
-        prevent_escalation()?;
+    if !allow && root()? == Root::APatch {
+        network_identity()?;
+    } else {
+        if !allow {
+            prevent_escalation()?;
+        }
+        restrict_service(false, false)?;
     }
-    restrict_service(false, false)?;
     let error = Command::new("/system/bin/su")
         .args(["-c", "id -u"])
         .env_clear()
@@ -166,7 +252,9 @@ pub fn verify_su_isolation() -> Result<()> {
                     libc::kill(-(child.id() as i32), libc::SIGKILL);
                 }
                 let _ = child.wait();
-                anyhow::bail!("su probe timed out; pre-authorize shell in KernelSU before testing")
+                anyhow::bail!(
+                    "su probe timed out; pre-authorize shell in the root manager before testing"
+                )
             }
             std::thread::sleep(Duration::from_millis(20));
         };
@@ -177,10 +265,28 @@ pub fn verify_su_isolation() -> Result<()> {
     }
     ensure!(
         outcomes[0],
-        "baseline su did not obtain root; authorize shell in KernelSU and repeat"
+        "baseline su did not obtain root; authorize shell in the root manager and repeat"
     );
-    ensure!(!outcomes[1], "KSU_NO_NEW_PRIVS failed to block su");
+    ensure!(!outcomes[1], "network worker protection failed to block su");
     Ok(())
+}
+
+fn network_identity() -> Result<()> {
+    match root()? {
+        Root::KernelSu => {
+            prevent_escalation()?;
+            identity(2000, &[3003])
+        }
+        Root::APatch => {
+            identity(apatch::WORKER_UID, &[3003])?;
+            ensure!(
+                !apatch::authorized(),
+                "APatch grants root to UID {}; revoke it",
+                apatch::WORKER_UID
+            );
+            Ok(())
+        }
+    }
 }
 
 pub fn restrict_network(test: bool) -> Result<()> {
@@ -191,9 +297,8 @@ pub fn restrict_network(test: bool) -> Result<()> {
         );
         return Ok(());
     }
-    prevent_escalation()?;
-    identity(2000, &[3003])?;
-    context("u:r:altdb_net:s0")?;
+    network_identity()?;
+    context(NETWORK_CONTEXT)?;
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } == 0,
         "no_new_privs failed"
@@ -214,7 +319,10 @@ pub fn restrict_service(root: bool, test: bool) -> Result<()> {
         return Ok(());
     }
     if root {
-        context("u:r:ksu:s0")?;
+        // APatch chooses the context of its root processes; keep the daemon's.
+        if self::root()? == Root::KernelSu {
+            context("u:r:ksu:s0")?;
+        }
         return Ok(());
     }
     // AOSP adbd supplemental groups, API 30 baseline.
@@ -224,7 +332,7 @@ pub fn restrict_service(root: bool, test: bool) -> Result<()> {
             1004, 1007, 1011, 1015, 1028, 1078, 3001, 3002, 3003, 3006, 3009, 3011,
         ],
     )?;
-    context("u:r:shell:s0")?;
+    context(SHELL_CONTEXT)?;
     Ok(())
 }
 

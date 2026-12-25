@@ -1,13 +1,15 @@
 # altdb
 
-A standalone ADB daemon for KernelSU with TLS over TCP or guest-to-host `vsock`, plus optional USB rescue.
+A standalone ADB daemon for KernelSU and APatch with TLS over TCP or guest-to-host `vsock`, plus optional USB rescue.
 
-Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the KernelSU WebUI. System `adbd` and its existing keys are left untouched.
+> **Unofficial APatch port.** This branch modifies [LSPosed/AltDusB](https://github.com/LSPosed/AltDusB) (a fork of [Dr-TSNG/altdb](https://github.com/Dr-TSNG/altdb) 0.4.0 that adds USB) so that it also runs under APatch. Please do not report APatch problems to the upstream projects. It has been tested on a single Android 12 device with kernel 4.19; the KernelSU code path is kept but was not retested. On APatch, boot-only USB rescue, module uninstall and APatch's soft reboot are untested. See [APatch](docs/ARCHITECTURE.md#apatch) for the design.
+
+Connect with the standard `adb` client and manage pairing, ports, interfaces, and permissions from the module WebUI. System `adbd` and its existing keys are left untouched.
 
 ## Highlights
 
 - **TLS 1.3 for network transports**: TCP connections use 6-digit SPAKE2 pairing and per-host key authorization with no plaintext fallback. `vsock` authenticates the VM host (CID 2) directly via TLS without pairing.
-- **Privilege separation**: Network parsing runs in an unprivileged `altdb_net` worker (UID 2000, root escalation blocked via KernelSU), while each ADB service runs in its own isolated child process.
+- **Privilege separation**: Network parsing runs in an unprivileged `altdb_net` worker (KernelSU: UID 2000 with root escalation blocked; APatch: UID 9999, which belongs to no app and is checked at startup to have no root access), while each ADB service runs in its own isolated child process.
 - **Everyday ADB support**: Interactive and non-interactive shell, `push`/`pull` file sync, app install/uninstall, `logcat`, `reboot`, and `forward`/`reverse` port forwarding.
 - **Flexible networking**: Auto-binds active Wi-Fi IPv4 interfaces with mDNS discovery by default, or bind specific interfaces (Ethernet, VPN, cellular) with per-interface socket binding and ingress filtering.
 - **Clean lifecycle**: Starts early during `post-fs-data`, yields automatically whenever system debugging is enabled, supports KernelSU hot install, and preserves active sessions across framework-only soft restarts.
@@ -16,14 +18,14 @@ Connect with the standard `adb` client and manage pairing, ports, interfaces, an
 ## Requirements
 
 - **Android 11+** (API 30+) on **ARM64** (`arm64-v8a`)
-- **KernelSU v3.2.5** (`32525`) or later
+- **KernelSU v3.2.5** (`32525`) or later, or **APatch** (verified with APatch `11313` / KernelPatch `0.14.0`)
 - A computer with standard **`adb`** installed:
   - **TCP**: reachable IPv4 network
   - **vsock**: VM environment with `AF_VSOCK` transport
 
 ## Quick Start (TCP)
 
-1. Install the module ZIP in KernelSU Manager. On KernelSU versions with hot install, altdb starts immediately; otherwise reboot as prompted.
+1. Install the module ZIP in KernelSU Manager or APatch. On KernelSU versions with hot install, altdb starts immediately; otherwise, and always on APatch, reboot.
 2. Disable system **USB debugging** and **Wireless debugging**.
 3. Open the module **WebUI** and select **Start pairing**.
 4. Run the commands shown in the WebUI on your computer and enter the 6-digit pairing code:
@@ -37,7 +39,7 @@ Connect with the standard `adb` client and manage pairing, ports, interfaces, an
 
 ## Controls & Coexistence
 
-- **Enable / disable**: Toggle altdb using the WebUI master switch, the KernelSU module **Action** button, or `altdb ctl toggle`. Turning it off persists the state and disconnects active sessions.
+- **Enable / disable**: Toggle altdb using the WebUI master switch, the module **Action** button, or `altdb ctl toggle`. Turning it off persists the state and disconnects active sessions.
 - **System debugging coexistence**: Both TCP and `vsock` backends automatically pause while system USB or wireless debugging is enabled (or system `adbd` is running), closing listeners and sessions. Once debugging is turned off and `adbd` has stopped, altdb resumes automatically in `shell` mode.
 
 ## Settings
@@ -58,8 +60,8 @@ All options are configured from the module WebUI:
 
 ### Permissions, Shell Environment & Upgrades
 
-- Sessions start with `shell` permissions by default; access to `su` follows KernelSU's grant for `shell`.
-- After `adb root`, new shells append `/data/adb/ksu/bin` to `PATH`. Interactive shells load `/data/adb/ksu/.ksurc` when present, matching KernelSU; non-interactive commands (`adb shell <cmd>`, `adb exec-out <cmd>`) do not. Running `adb unroot` restores the default environment for new shells.
+- Sessions start with `shell` permissions by default; access to `su` follows KernelSU's grant for `shell`. **APatch always grants root to `shell`**, so any paired computer can run `su`, exactly as with system `adb`.
+- After `adb root`, new shells append `/data/adb/ksu/bin` to `PATH`. Interactive shells load `/data/adb/ksu/.ksurc` when present, matching KernelSU (`/data/adb/ap/bin` and `/data/adb/ap/.aprc` on APatch); non-interactive commands (`adb shell <cmd>`, `adb exec-out <cmd>`) do not. Running `adb unroot` restores the default environment for new shells.
 - Module updates preserve settings and paired computers (hot install restarts the daemon and disconnects active sessions without requiring re-pairing). Uninstalling removes altdb's own data directory (`/data/adb/altdb`).
 
 ## USB rescue
@@ -91,7 +93,7 @@ altdb ctl toggle       # Enable or disable altdb
 altdb ctl pair-start   # Open a 5-minute TCP pairing window
 altdb ctl pair-stop    # Close the active pairing window
 altdb ctl logs         # Show recent daemon events
-altdb doctor           # Check KernelSU version, UAPI, and escalation isolation
+altdb doctor           # Check the root manager and escalation isolation
 ```
 
 ## Scope & Troubleshooting

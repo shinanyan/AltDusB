@@ -1,3 +1,4 @@
+mod apatch;
 pub mod daemon;
 mod environment;
 pub mod ipc;

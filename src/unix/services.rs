@@ -294,6 +294,11 @@ fn shell(
     } else {
         environment::ANDROID_PATH
     };
+    let (root_bin, root_rc) = if root {
+        ksu::root_shell(test)?
+    } else {
+        ("", "")
+    };
     let user = if unsafe { libc::getuid() } == 0 {
         "root"
     } else {
@@ -307,7 +312,7 @@ fn shell(
         .env(
             "PATH",
             if root {
-                format!("{path}:/data/adb/ksu/bin")
+                format!("{path}:{root_bin}")
             } else {
                 path.to_owned()
             },
@@ -320,10 +325,10 @@ fn shell(
         .env("LOGNAME", user)
         .current_dir("/");
     environment::inherit_android_runtime(&mut command);
-    // Match KernelSU: ENV is sourced by interactive shells only. Do not
+    // Match KernelSU and APatch: ENV is sourced by interactive shells only. Do not
     // prepend rc commands to shell -c / exec services or alter their output.
-    if root && std::path::Path::new("/data/adb/ksu/.ksurc").is_file() {
-        command.env("ENV", "/data/adb/ksu/.ksurc");
+    if root && std::path::Path::new(root_rc).is_file() {
+        command.env("ENV", root_rc);
     }
     let mut terminal = None;
     if args.pty {

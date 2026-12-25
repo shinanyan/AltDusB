@@ -50,6 +50,7 @@ fn run() -> Result<()> {
         "service" => services::run(),
         "pty" => pty::run(),
         "probe-ksu" => ksu::prevent_escalation(),
+        "probe-apatch" => ksu::probe_apatch(),
         "probe-shell-su" => {
             ensure!(args.len() == 2, "probe mode required");
             ksu::probe_shell_su(args[1] == "allow")
@@ -59,13 +60,17 @@ fn run() -> Result<()> {
                 ensure!(args.len() == 2, "unexpected doctor options");
                 ksu::check()?;
                 let result = ksu::verify_su_isolation();
+                let blocked = match ksu::root()? {
+                    ksu::Root::KernelSu => "ksu_no_new_privs_blocks_su",
+                    ksu::Root::APatch => "network_uid_blocks_su",
+                };
                 println!(
                     "{}",
                     match &result {
                         Ok(()) => serde_json::json!({
                             "ok": true,
                             "shell_authorized": true,
-                            "ksu_no_new_privs_blocks_su": true,
+                            (blocked): true,
                         }),
                         Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
                     }
@@ -75,16 +80,12 @@ fn run() -> Result<()> {
             ensure!(args.len() == 1, "unexpected doctor options");
             let result = ksu::check();
             match result {
-                Ok(info) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({
-                            "ok": true,
-                            "kernelsu": info,
-                            "android_min": 30,
-                            "arch": "aarch64",
-                        })
-                    );
+                Ok(environment) => {
+                    let mut report = serde_json::to_value(environment)?;
+                    report["ok"] = true.into();
+                    report["android_min"] = 30.into();
+                    report["arch"] = "aarch64".into();
+                    println!("{report}");
                     Ok(())
                 }
                 Err(e) => {
